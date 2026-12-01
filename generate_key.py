@@ -1,23 +1,53 @@
 """
-Step 1: Shared Secret Key Generator
-----------------------------------
-Generates a symmetric Fernet key and saves it to 'secret.key'.
-Both the server and the client must have a copy of this exact key.
+Step 1: Key Generator (RSA Keypair + Shared HMAC Secret)
+--------------------------------------------------------
+Generates three files:
+1. rsa_private.pem : Server's private key (KEEP ONLY ON SERVER).
+2. rsa_public.pem  : Server's public key (copy to Client so it can encrypt).
+3. hmac.key        : Shared 32-byte secret (copy to BOTH Client and Server).
 """
 
-from cryptography.fernet import Fernet
+import secrets
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 
 def main() -> None:
-    # Fernet.generate_key() creates a 32-byte (256-bit) cryptographically random key
-    # encoded in URL-safe base64.
-    key = Fernet.generate_key()
+    # 1. Generate a 2048-bit RSA private key on the server.
+    private_key = rsa.generate_private_key(
+        public_exponent=65537,
+        key_size=2048,
+    )
+    public_key = private_key.public_key()
 
-    with open("secret.key", "wb") as key_file:
-        key_file.write(key)
+    # 2. Save the RSA private key (PKCS8 PEM format, unencrypted for local testing).
+    with open("rsa_private.pem", "wb") as f:
+        f.write(
+            private_key.private_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PrivateFormat.PKCS8,
+                encryption_algorithm=serialization.NoEncryption(),
+            )
+        )
 
-    print("Generated 'secret.key' successfully.")
-    print("Keep this file private and copy it to both the client and server.")
+    # 3. Save the RSA public key so the client can encrypt knocks for this server.
+    with open("rsa_public.pem", "wb") as f:
+        f.write(
+            public_key.public_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+        )
+
+    # 4. Generate a 32-byte (256-bit) cryptographically random shared HMAC secret.
+    hmac_secret = secrets.token_bytes(32)
+    with open("hmac.key", "wb") as f:
+        f.write(hmac_secret)
+
+    print("Generated keys successfully:")
+    print("  - rsa_private.pem  (Server only — keep secret!)")
+    print("  - rsa_public.pem   (Share with Client)")
+    print("  - hmac.key         (Share with both Client and Server — keep secret!)")
 
 
 if __name__ == "__main__":
