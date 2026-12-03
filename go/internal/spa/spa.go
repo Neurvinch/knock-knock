@@ -8,23 +8,28 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"math"
 	"os"
 	"time"
 )
 
 const (
-	MaxClockSkew      = 10 * time.Second
+	// TimestampFormat is date.month.year.hour.min (DD.MM.YYYY.HH.MM) in UTC.
+	TimestampFormat   = "02.01.2006.15.04"
 	OpenDuration      = 30 * time.Second
 	HMACTagBytes      = 32  // SHA-256 digest size
 	MaxPlaintextBytes = 190 // RSA-2048 OAEP-SHA256 max plaintext size
 )
 
-type Payload struct {
-	Timestamp float64 `json:"timestamp"`
-	Port      int     `json:"port"`
-	Lat       float64 `json:"lat"`
-	Lon       float64 `json:"lon"`
+// KnockToken is what gets encrypted with the server's RSA public key.
+type KnockToken struct {
+	Port int    `json:"port"`
+	HMAC string `json:"hmac"`
+}
+
+// BuildKnockMessage builds "<DD.MM.YYYY.HH.MM>:<port>" in UTC.
+// Both client and server build this exact same string independently.
+func BuildKnockMessage(t time.Time, port int) []byte {
+	return []byte(fmt.Sprintf("%s:%d", t.UTC().Format(TimestampFormat), port))
 }
 
 func LoadPrivateKey(path string) (*rsa.PrivateKey, error) {
@@ -74,16 +79,4 @@ func ComputeHMAC(key, msg []byte) []byte {
 	mac := hmac.New(sha256.New, key)
 	mac.Write(msg)
 	return mac.Sum(nil)
-}
-
-func HaversineKM(lat1, lon1, lat2, lon2 float64) float64 {
-	const earthRadiusKM = 6371.0
-	dLat := (lat2 - lat1) * math.Pi / 180.0
-	dLon := (lon2 - lon1) * math.Pi / 180.0
-	lat1Rad := lat1 * math.Pi / 180.0
-	lat2Rad := lat2 * math.Pi / 180.0
-
-	a := math.Sin(dLat/2)*math.Sin(dLat/2) +
-		math.Cos(lat1Rad)*math.Cos(lat2Rad)*math.Sin(dLon/2)*math.Sin(dLon/2)
-	return 2 * earthRadiusKM * math.Atan2(math.Sqrt(a), math.Sqrt(1-a))
 }

@@ -5,13 +5,15 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
-	"math"
 	"net"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -26,16 +28,32 @@ func runFirewallCmd(args []string, dryRun bool) error {
 		return nil
 	}
 	cmd := exec.Command(args[0], args[1:]...)
-	return cmd.Run()
+	if out, err := cmd.CombinedOutput(); err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			return fmt.Errorf("%w: %s", err, msg)
+		}
+		return err
+	}
+	return nil
+}
+
+func windowsNetshPath() string {
+	sysRoot := os.Getenv("SystemRoot")
+	if sysRoot == "" {
+		sysRoot = `C:\Windows`
+	}
+	return filepath.Join(sysRoot, "System32", "netsh.exe")
 }
 
 func firewallArgs(action, clientIP string, port int) ([]string, error) {
 	ruleName := fmt.Sprintf("SPA_Allow_%s_%d", clientIP, port)
 	switch runtime.GOOS {
 	case "windows":
+		netsh := windowsNetshPath()
 		if action == "open" {
 			return []string{
-				"netsh", "advfirewall", "firewall", "add", "rule",
+				netsh, "advfirewall", "firewall", "add", "rule",
 				"name=" + ruleName,
 				"dir=in", "action=allow", "protocol=TCP",
 				"localport=" + strconv.Itoa(port),
@@ -43,7 +61,7 @@ func firewallArgs(action, clientIP string, port int) ([]string, error) {
 			}, nil
 		}
 		return []string{
-			"netsh", "advfirewall", "firewall", "delete", "rule",
+			netsh, "advfirewall", "firewall", "delete", "rule",
 			"name=" + ruleName,
 		}, nil
 	case "linux":
@@ -62,56 +80,51 @@ func firewallArgs(action, clientIP string, port int) ([]string, error) {
 	}
 }
 
+func verifyClientHMAC(clientHMAC, hmacKey []byte, port int) (bool, string) {
+	now := time.Now()
+	// Check current minute, and previous minute in case the minute rolled over in transit.
+	for _, t := range []time.Time{now, now.Add(-1 * time.Minute)} {
+		serverMsg := spa.BuildKnockMessage(t, port)
+		serverHMAC := spa.ComputeHMAC(hmacKey, serverMsg)
+		if hmac.Equal(clientHMAC, serverHMAC) {
+			return true, string(serverMsg)
+		}
+	}
+	return false, ""
+}
+
 func handlePacket(
 	data []byte,
 	senderIP string,
 	privKey *rsa.PrivateKey,
 	hmacKey []byte,
 	dryRun bool,
-	centerLat, centerLon, radiusKM float64,
-	useGeofence bool,
 ) {
-	// 1. Decrypt with Server's RSA private key. Invalid packets are dropped silently.
+	// 1. Decrypt the client's RSA-encrypted token using the Server's private key.
 	plaintext, err := rsa.DecryptOAEP(sha256.New(), rand.Reader, privKey, data, nil)
-	if err != nil || len(plaintext) <= spa.HMACTagBytes {
+	if err != nil {
 		return
 	}
 
-	// 2. Verify HMAC-SHA256 in constant time.
-	receivedTag := plaintext[:spa.HMACTagBytes]
-	msgBytes := plaintext[spa.HMACTagBytes:]
-	expectedTag := spa.ComputeHMAC(hmacKey, msgBytes)
-	if !hmac.Equal(receivedTag, expectedTag) {
-		log.Printf("[DROPPED] Invalid HMAC from %s", senderIP)
+	var token spa.KnockToken
+	if err := json.Unmarshal(plaintext, &token); err != nil {
+		return
+	}
+	if token.Port < 1 || token.Port > 65535 {
 		return
 	}
 
-	// 3. Parse JSON payload and validate fields.
-	var payload spa.Payload
-	if err := json.Unmarshal(msgBytes, &payload); err != nil {
-		return
-	}
-	if payload.Port < 1 || payload.Port > 65535 {
-		return
-	}
-	if payload.Lat < -90 || payload.Lat > 90 || payload.Lon < -180 || payload.Lon > 180 {
+	clientHMAC, err := hex.DecodeString(token.HMAC)
+	if err != nil || len(clientHMAC) != spa.HMACTagBytes {
 		return
 	}
 
-	now := float64(time.Now().UnixNano()) / 1e9
-	age := math.Abs(now - payload.Timestamp)
-	if age > spa.MaxClockSkew.Seconds() {
-		log.Printf("[DROPPED] Stale knock from %s (age=%.2fs)", senderIP, age)
+	// 2. Server builds its own message = "<DD.MM.YYYY.HH.MM>:<port>", computes
+	//    serverHMAC, and compares clientHMAC == serverHMAC in constant time.
+	ok, matchedMsg := verifyClientHMAC(clientHMAC, hmacKey, token.Port)
+	if !ok {
+		log.Printf("[DROPPED] clientHMAC != serverHMAC from %s (port=%d)", senderIP, token.Port)
 		return
-	}
-
-	if useGeofence {
-		dist := spa.HaversineKM(payload.Lat, payload.Lon, centerLat, centerLon)
-		if dist > radiusKM {
-			log.Printf("[DROPPED] Outside geofence from %s: (%.4f, %.4f) is %.1f km away (max %.1f km)",
-				senderIP, payload.Lat, payload.Lon, dist, radiusKM)
-			return
-		}
 	}
 
 	parsedIP := net.ParseIP(senderIP)
@@ -120,11 +133,10 @@ func handlePacket(
 	}
 	safeIP := parsedIP.String()
 
-	log.Printf("[VERIFIED] Knock from %s (lat=%.6f, lon=%.6f) for port %d",
-		safeIP, payload.Lat, payload.Lon, payload.Port)
+	log.Printf("[VERIFIED] clientHMAC == serverHMAC from %s (message=%q)", safeIP, matchedMsg)
 
-	// 4. Open firewall port for sender IP.
-	openCmd, err := firewallArgs("open", safeIP, payload.Port)
+	// 3. Open firewall port for sender IP.
+	openCmd, err := firewallArgs("open", safeIP, token.Port)
 	if err != nil {
 		log.Printf("[ERROR] %v", err)
 		return
@@ -133,19 +145,19 @@ func handlePacket(
 		log.Printf("[ERROR] Firewall open failed (need Admin/root?): %v", err)
 		return
 	}
-	log.Printf("[OPEN] Port %d opened for %s for %s", payload.Port, safeIP, spa.OpenDuration)
+	log.Printf("[OPEN] Port %d opened for %s for %s", token.Port, safeIP, spa.OpenDuration)
 
-	// 5. Schedule automatic closure after 30 seconds without blocking the listener.
+	// 4. Schedule automatic closure after 30 seconds.
 	time.AfterFunc(spa.OpenDuration, func() {
-		closeCmd, err := firewallArgs("close", safeIP, payload.Port)
+		closeCmd, err := firewallArgs("close", safeIP, token.Port)
 		if err != nil {
 			return
 		}
 		if err := runFirewallCmd(closeCmd, dryRun); err != nil {
-			log.Printf("[ERROR] Failed to close port %d for %s: %v", payload.Port, safeIP, err)
+			log.Printf("[ERROR] Failed to close port %d for %s: %v", token.Port, safeIP, err)
 			return
 		}
-		log.Printf("[CLOSED] Port %d closed for %s", payload.Port, safeIP)
+		log.Printf("[CLOSED] Port %d closed for %s", token.Port, safeIP)
 	})
 }
 
@@ -154,9 +166,6 @@ func main() {
 	knockPort := flag.Int("knock-port", 31337, "UDP port to listen on")
 	privKeyPath := flag.String("priv-key", "rsa_private.pem", "Path to server's RSA private key")
 	hmacKeyPath := flag.String("hmac-key", "hmac.key", "Path to shared HMAC secret key")
-	centerLat := flag.Float64("center-lat", math.NaN(), "Optional geofence center latitude")
-	centerLon := flag.Float64("center-lon", math.NaN(), "Optional geofence center longitude")
-	radiusKM := flag.Float64("radius-km", 50.0, "Allowed geofence radius in km")
 	dryRun := flag.Bool("dry-run", false, "Print firewall commands instead of executing them")
 	flag.Parse()
 
@@ -168,8 +177,6 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to load HMAC key: %v", err)
 	}
-
-	useGeofence := !math.IsNaN(*centerLat) && !math.IsNaN(*centerLon)
 
 	listenAddr := net.JoinHostPort(*host, strconv.Itoa(*knockPort))
 	pc, err := net.ListenPacket("udp", listenAddr)
@@ -198,16 +205,6 @@ func main() {
 		packet := make([]byte, n)
 		copy(packet, buf[:n])
 
-		go handlePacket(
-			packet,
-			udpAddr.IP.String(),
-			privKey,
-			hmacKey,
-			*dryRun,
-			*centerLat,
-			*centerLon,
-			*radiusKM,
-			useGeofence,
-		)
+		go handlePacket(packet, udpAddr.IP.String(), privKey, hmacKey, *dryRun)
 	}
 }
