@@ -28,6 +28,7 @@ func runFirewallCmd(args []string, dryRun bool) error {
 		return nil
 	}
 	cmd := exec.Command(args[0], args[1:]...)
+	return cmd.Run()
 	if out, err := cmd.CombinedOutput(); err != nil {
 		msg := strings.TrimSpace(string(out))
 		if msg != "" {
@@ -53,6 +54,7 @@ func firewallArgs(action, clientIP string, port int) ([]string, error) {
 		netsh := windowsNetshPath()
 		if action == "open" {
 			return []string{
+				"netsh", "advfirewall", "firewall", "add", "rule",
 				netsh, "advfirewall", "firewall", "add", "rule",
 				"name=" + ruleName,
 				"dir=in", "action=allow", "protocol=TCP",
@@ -61,6 +63,7 @@ func firewallArgs(action, clientIP string, port int) ([]string, error) {
 			}, nil
 		}
 		return []string{
+			"netsh", "advfirewall", "firewall", "delete", "rule",
 			netsh, "advfirewall", "firewall", "delete", "rule",
 			"name=" + ruleName,
 		}, nil
